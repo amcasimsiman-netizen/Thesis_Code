@@ -540,7 +540,7 @@ def default_params(max_time=50.0, frames=500, h=0.002):
         'DOMAIN_RADIUS': domain_radius,
         'GRID_RES': 200,
         'CIRCULAR_DOMAIN': True,
-        'ISOTROPIC_LAPLACIAN': True,
+        'ISOTROPIC_LAPLACIAN': False,
         'GL_ETA': 2.0,
         'GL_R': 1.00,
         'GL_A': -2.0,

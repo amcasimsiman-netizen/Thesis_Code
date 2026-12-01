@@ -16,8 +16,8 @@ Python implementation of the Dilão & Hauser chemical signal propagating wave.
 * **`CASE_3.py`**: Multiple cells aggregating toward a signal source.
 * **`CASE_4.py`**: Multiple cells aggregating toward two signal sources.
 * **`CASE_5.py`**: Collective migration toward multiple signal cells with time-delayed signaling.
-* **`SPIRAL_CASE1.py`**: Symmetric arrangement of cells around a signal source.
-* **`SPIRAL_CASE2.py`**: Randomly placed cells around a signal source.
+* **`SPIRAL_CASE1.py`**: Symmetric arrangement of cells around emission center.
+* **`SPIRAL_CASE2.py`**: Randomly placed cells around emission center.
 
 ## Running the Cases
 Run any self-contained case script to execute the simulation and generate its `.mp4` animation:
