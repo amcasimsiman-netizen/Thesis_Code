@@ -2,6 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.animation import FuncAnimation, FFMpegWriter
+from scipy import sparse
 
 
 class Cell:
@@ -30,7 +31,6 @@ class Cell:
         self.center_of_mass = self.calculate_center_of_mass()
         self.original_hat_x_vectors = self.n - self.center_of_mass
         self.original_hat_y_vectors = self.n - np.roll(self.n, 1, axis=0)
-        self.reach = 0.0
 
     def get_membrane_positions(self):
         return self.m
@@ -39,7 +39,7 @@ class Cell:
         return self.n
 
     @staticmethod
-    def _polygon_moments(points, weight):
+    def polygon_moments(points, weight):
         x, y = points[:, 0], points[:, 1]
         x_next, y_next = np.roll(x, -1), np.roll(y, -1)
         dx = x - x_next
@@ -49,8 +49,8 @@ class Cell:
         return mx, my, area
 
     def calculate_center_of_mass(self):
-        mx1, my1, a1 = self._polygon_moments(self.m, self.rho1)
-        mx2, my2, a2 = self._polygon_moments(self.n, self.rho2 - self.rho1)
+        mx1, my1, a1 = self.polygon_moments(self.m, self.rho1)
+        mx2, my2, a2 = self.polygon_moments(self.n, self.rho2 - self.rho1)
         area = a1 + a2
 
         if abs(area) < 1e-10:
@@ -74,54 +74,43 @@ class ChemicalSignalModule:
 
         if parameters.get('CIRCULAR_DOMAIN', True):
             self.inside = dist <= self.radius
-            wall_dist = self.radius - dist
         else:
             self.inside = np.ones((self.n, self.n), dtype=bool)
-            wall_dist = np.minimum(np.minimum(gx + self.radius, self.radius - gx),
-                                   np.minimum(gy + self.radius, self.radius - gy))
-
-        width = parameters.get('EDGE_WIDTH', 0.0)
-        drop = parameters.get('EDGE_BETA_DROP', 0.0)
-        if width > 0 and drop > 0:
-            ramp = np.clip((width - wall_dist) / width, 0.0, 1.0)
-        else:
-            ramp = np.zeros_like(wall_dist)
-        self.beta_field = parameters['GL_R'] - drop * ramp
-
-        if parameters.get('ISOTROPIC_LAPLACIAN', True):
-            near_w, diag_w = 4.0, 1.0
-            self.lap_scale = 1.0 / (6.0 * self.k**2)
-            self.stability_limit = 0.375
-        else:
-            near_w, diag_w = 1.0, 0.0
-            self.lap_scale = 1.0 / self.k**2
-            self.stability_limit = 0.25
 
         padded = np.pad(self.inside, 1, constant_values=False)
         self.nearest = {}
-        self.stencil = []
-        for dj in (-1, 0, 1):
-            for di in (-1, 0, 1):
-                if dj == 0 and di == 0:
-                    continue
-                nbr = padded[1 + dj:1 + dj + self.n, 1 + di:1 + di + self.n]
-                if dj == 0 or di == 0:
-                    self.nearest[(dj, di)] = nbr
-                    weight = near_w
-                else:
-                    weight = diag_w
-                if weight > 0:
-                    self.stencil.append((weight, nbr.astype(float), dj, di))
+        for dj, di in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            self.nearest[(dj, di)] = padded[1 + dj:1 + dj + self.n, 1 + di:1 + di + self.n]
+
+        size = int(self.inside.sum())
+        self.index = -np.ones((self.n, self.n), dtype=int)
+        self.index[self.inside] = np.arange(size)
+
+        rows, cols = [], []
+        for (dj, di), nbr in self.nearest.items():
+            jj, ii = np.nonzero(self.inside & nbr)
+            rows.append(self.index[jj, ii])
+            cols.append(self.index[jj + dj, ii + di])
+        rows = np.concatenate(rows)
+        cols = np.concatenate(cols)
+
+        adjacency = sparse.csr_matrix((np.ones(rows.size), (rows, cols)), shape=(size, size))
+        neighbor_count = np.asarray(adjacency.sum(axis=1)).ravel()
+        self.laplacian = (adjacency - sparse.diags(neighbor_count)) / self.k**2
+
+        h = parameters['MAX_TIME'] / parameters['N_TIMESTEPS']
+        identity = sparse.identity(size, format='csr')
+        self.A_C = identity + parameters['MU_C'] * h * self.laplacian
+        self.A_W = identity + parameters['MU_W'] * h * self.laplacian
 
         self.C = np.zeros((self.n, self.n))
         self.W = np.zeros((self.n, self.n))
         self._gradient_cache = None
         self._dt_cache = None
 
-        h = parameters['MAX_TIME'] / parameters['N_TIMESTEPS']
         lam = max(parameters['MU_C'], parameters['MU_W']) * h / self.k**2
-        if lam >= self.stability_limit:
-            raise ValueError(f"Unstable scheme: mu*h/k^2 = {lam:.3f} must be < {self.stability_limit}")
+        if lam >= 0.25:
+            raise ValueError(f"Unstable scheme: mu*h/k^2 = {lam:.3f} must be < 0.25")
 
     def add_source(self, center, start_time=0.0):
         self.sources.append((np.asarray(center, dtype=float), float(start_time)))
@@ -130,12 +119,12 @@ class ChemicalSignalModule:
         for idx, (center, start_time) in enumerate(self.sources):
             if idx in self.seeded or t < start_time:
                 continue
-            self._seed(center)
+            self.seed(center)
             self.seeded.add(idx)
             self._gradient_cache = None
             self._dt_cache = None
 
-    def _seed(self, center):
+    def seed(self, center):
         rho = np.sqrt(-self.params['GL_ETA'] / self.params['GL_A'])
         i0 = int(np.floor((center[0] + self.radius) / self.k))
         j0 = int(np.floor((center[1] + self.radius) / self.k))
@@ -146,34 +135,23 @@ class ChemicalSignalModule:
             self.C[j, i] = rho * np.cos(phase)
             self.W[j, i] = rho * np.sin(phase)
 
-    def _laplacian(self, F):
-        P = np.pad(F, 1)
-        n = self.n
-        out = np.zeros_like(F)
-        for weight, nbr, dj, di in self.stencil:
-            out += weight * nbr * (P[1 + dj:1 + dj + n, 1 + di:1 + di + n] - F)
-        return out * self.lap_scale * self.inside
-
-    def _compute_rates(self):
+    def reaction(self, c, w):
         p = self.params
-        C, W = self.C, self.W
-        mag = C**2 + W**2
-
-        reaction_c = p['GL_ETA'] * C - self.beta_field * W + mag * (p['GL_A'] * C - p['GL_B'] * W)
-        reaction_w = self.beta_field * C + p['GL_ETA'] * W + mag * (p['GL_A'] * W + p['GL_B'] * C)
-
-        dC_dt = (reaction_c + p['MU_C'] * self._laplacian(C)) * self.inside
-        dW_dt = (reaction_w + p['MU_W'] * self._laplacian(W)) * self.inside
-        return dC_dt, dW_dt
+        mag = c**2 + w**2
+        r_c = p['GL_ETA'] * c - p['GL_R'] * w + mag * (p['GL_A'] * c - p['GL_B'] * w)
+        r_w = p['GL_R'] * c + p['GL_ETA'] * w + mag * (p['GL_A'] * w + p['GL_B'] * c)
+        return r_c, r_w
 
     def step(self, h):
-        dC_dt, dW_dt = self._compute_rates()
-        self.C = self.C + h * dC_dt
-        self.W = self.W + h * dW_dt
+        c = self.C[self.inside]
+        w = self.W[self.inside]
+        r_c, r_w = self.reaction(c, w)
+        self.C[self.inside] = self.A_C @ c + h * r_c
+        self.W[self.inside] = self.A_W @ w + h * r_w
         self._gradient_cache = None
         self._dt_cache = None
 
-    def _gradient_fields(self):
+    def gradient_fields(self):
         if self._gradient_cache is None:
             C, n = self.C, self.n
             P = np.pad(C, 1)
@@ -186,13 +164,17 @@ class ChemicalSignalModule:
             self._gradient_cache = (gx, gy)
         return self._gradient_cache
 
-    def _time_derivative_field(self):
+    def time_derivative_field(self):
         if self._dt_cache is None:
-            dC_dt, _ = self._compute_rates()
+            c = self.C[self.inside]
+            w = self.W[self.inside]
+            r_c, _ = self.reaction(c, w)
+            dC_dt = np.zeros((self.n, self.n))
+            dC_dt[self.inside] = r_c + self.params['MU_C'] * (self.laplacian @ c)
             self._dt_cache = dC_dt
         return self._dt_cache
 
-    def _sample(self, F, points):
+    def sample(self, F, points):
         u = np.clip((points[:, 0] + self.radius) / self.k, 0, self.n - 1.000001)
         v = np.clip((points[:, 1] + self.radius) / self.k, 0, self.n - 1.000001)
         i = u.astype(int)
@@ -203,11 +185,11 @@ class ChemicalSignalModule:
                 + fv * ((1 - fu) * F[j + 1, i] + fu * F[j + 1, i + 1]))
 
     def calculate_gradient(self, positions):
-        gx, gy = self._gradient_fields()
-        grad = np.column_stack((self._sample(gx, positions), self._sample(gy, positions)))
+        gx, gy = self.gradient_fields()
+        grad = np.column_stack((self.sample(gx, positions), self.sample(gy, positions)))
 
         if self.params.get('DIRECTIONAL_SENSING', True):
-            dC_dt = self._sample(self._time_derivative_field(), positions)
+            dC_dt = self.sample(self.time_derivative_field(), positions)
             rising_phase = (np.sign(dC_dt) > 0)[:, None]
             grad = np.where(rising_phase, grad, 0.0)
 
@@ -250,16 +232,14 @@ class CollisionModule:
         close = np.triu(gaps < reaches[:, None] + reaches[None, :], k=1)
 
         for i, j in np.argwhere(close):
-            self._check_one_way(all_cells[i], all_cells[j])
-            self._check_one_way(all_cells[j], all_cells[i])
+            self.check_one_way(all_cells[i], all_cells[j])
+            self.check_one_way(all_cells[j], all_cells[i])
 
-    def _check_one_way(self, cell_a, cell_b):
+    def check_one_way(self, cell_a, cell_b):
         offsets = cell_a.m - cell_b.center_of_mass
         dists_sq = np.einsum('ij,ij->i', offsets, offsets)
 
-        near = np.flatnonzero(
-            ~cell_a.bonded & (dists_sq < cell_b.reach**2)
-        )
+        near = np.flatnonzero(~cell_a.bonded & (dists_sq < cell_b.reach**2))
 
         if near.size == 0:
             return
@@ -272,12 +252,12 @@ class CollisionModule:
             if cell_a.bonded[node_a]:
                 continue
 
-            candidate_b = self._nearest_free_node(cell_a.m[node_a], cell_b, tri)
+            candidate_b = self.nearest_free_node(cell_a.m[node_a], cell_b, tri)
 
             if candidate_b is None:
                 continue
 
-            self._bond(cell_a, node_a, cell_b, candidate_b)
+            self.bond(cell_a, node_a, cell_b, candidate_b)
 
             for offset_a in (-1, 1):
                 nbr_a = (node_a + offset_a) % n_a
@@ -292,10 +272,10 @@ class CollisionModule:
                         continue
 
                     if np.linalg.norm(cell_a.m[nbr_a] - cell_b.m[nbr_b]) < 0.1:
-                        self._bond(cell_a, nbr_a, cell_b, nbr_b)
+                        self.bond(cell_a, nbr_a, cell_b, nbr_b)
                         break
 
-    def _nearest_free_node(self, point, cell_b, tri):
+    def nearest_free_node(self, point, cell_b, tri):
         n_b = len(cell_b.m)
         window = self.params.get('BOND_SEARCH_WINDOW', 40)
 
@@ -308,7 +288,7 @@ class CollisionModule:
         d = np.linalg.norm(cell_b.m[idx] - point, axis=1)
         return int(idx[np.argmin(d)])
 
-    def _bond(self, cell_a, node_a, cell_b, node_b):
+    def bond(self, cell_a, node_a, cell_b, node_b):
         key_a = (cell_a.id, node_a)
         key_b = (cell_b.id, node_b)
 
@@ -376,9 +356,9 @@ class Simulation:
             print(f"t={current_time:.3f}: {bonds_after - bonds_before} new bonded pairs")
 
         if self.time_step == 0:
-            self._step_heuns_method(current_time)
+            self.step_heuns_method(current_time)
         else:
-            self._step_ab2_method(current_time)
+            self.step_ab2_method(current_time)
 
         self.chemical_module.step(self.h)
         self.time_step += 1
@@ -426,7 +406,7 @@ class Simulation:
             for cell, node in group:
                 forces_m[cell.id, node] = total_force
 
-    def _heun_second_stage(self, k1_m, k1_n, t):
+    def heun_second_stage(self, k1_m, k1_n, t):
         h = self.h
 
         predicted_states = []
@@ -451,7 +431,7 @@ class Simulation:
 
         return k2_m, k2_n
 
-    def _step_heuns_method(self, t):
+    def step_heuns_method(self, t):
         h = self.h
 
         k1_forces = [self._calculate_current_forces(cell, t) for cell in self.all_cells]
@@ -459,7 +439,7 @@ class Simulation:
         k1_n = np.stack([f[1] for f in k1_forces])
         self._apply_adhesion_forces(k1_m)
 
-        k2_m, k2_n = self._heun_second_stage(k1_m, k1_n, t)
+        k2_m, k2_n = self.heun_second_stage(k1_m, k1_n, t)
 
         for cell in self.all_cells:
             f1_m, f2_m = k1_m[cell.id], k2_m[cell.id]
@@ -474,7 +454,7 @@ class Simulation:
             cell.restart[:] = False
             cell.center_of_mass = cell.calculate_center_of_mass()
 
-    def _step_ab2_method(self, t):
+    def step_ab2_method(self, t):
         h = self.h
 
         current_forces = [self._calculate_current_forces(cell, t) for cell in self.all_cells]
@@ -483,7 +463,7 @@ class Simulation:
         self._apply_adhesion_forces(fn_m)
 
         if any(cell.restart.any() for cell in self.all_cells):
-            k2_m, k2_n = self._heun_second_stage(fn_m, fn_n, t)
+            k2_m, k2_n = self.heun_second_stage(fn_m, fn_n, t)
         else:
             k2_m = k2_n = None
 
@@ -512,20 +492,40 @@ class Simulation:
 
 
 
-def default_params(max_time=50.0, frames=500, h=0.002):
+def default_params(max_time=50.0, frames=500, h=0.002, placement='symmetric', random_seed=None):
     speed_factor = max(1, round(max_time / h / frames))
     n_timesteps = frames * speed_factor
     domain_radius = 10.0
     n_outer_cells = 8
     outer_ring_radius = 6.0
+    membrane_radius = 0.7
 
-    ring_angles = np.linspace(0, 2 * np.pi, n_outer_cells, endpoint=False)
-    outer_centers = [(outer_ring_radius * np.cos(a), outer_ring_radius * np.sin(a)) for a in ring_angles]
+    if placement == 'symmetric':
+        case_name = 'Spiral Wave - Symmetric'
+        ring_angles = np.linspace(0, 2 * np.pi, n_outer_cells, endpoint=False)
+        outer_centers = [(outer_ring_radius * np.cos(a), outer_ring_radius * np.sin(a)) for a in ring_angles]
+    elif placement == 'random':
+        case_name = 'Spiral Wave - Random'
+        rng = np.random.default_rng(random_seed)
+        outer_centers = []
+        min_center_dist = 2.0 * membrane_radius + 0.1  
+        min_source_dist = 2.0 * membrane_radius        
+        max_r = domain_radius - membrane_radius - 0.1  
+
+        while len(outer_centers) < n_outer_cells:
+            r = np.sqrt(rng.uniform(min_source_dist**2, max_r**2))
+            theta = rng.uniform(0, 2 * np.pi)
+            candidate = np.array([r * np.cos(theta), r * np.sin(theta)])
+
+            if all(np.linalg.norm(candidate - np.array(c)) >= min_center_dist for c in outer_centers):
+                outer_centers.append(tuple(candidate))
+    else:
+        raise ValueError(f"Unknown placement mode: {placement}")
 
     return {
-        'CASE_NAME': 'Case 1 (Spiral Wave)',
+        'CASE_NAME': case_name,
         'N_NODES': 300,
-        'MEMBRANE_RADIUS': 0.7,
+        'MEMBRANE_RADIUS': membrane_radius,
         'NUCLEUS_RADIUS': 0.175,
         'ALPHA': 0.5,
         'DELTA': 30,
@@ -540,22 +540,19 @@ def default_params(max_time=50.0, frames=500, h=0.002):
         'DOMAIN_RADIUS': domain_radius,
         'GRID_RES': 200,
         'CIRCULAR_DOMAIN': True,
-        'ISOTROPIC_LAPLACIAN': False,
         'GL_ETA': 2.0,
         'GL_R': 1.00,
         'GL_A': -2.0,
         'GL_B': 2.0,
         'MU_C': 0.1,
         'MU_W': 0.1,
-        'EDGE_WIDTH': 0.0,
-        'EDGE_BETA_DROP': 0.0,
         'DIRECTIONAL_SENSING': True,
 
         'SIGNAL_CENTERS': [(0.0, 0.0)],
         'SIGNAL_START_TIMES': [0.0],
         'OUTER_CENTERS': outer_centers,
 
-        'RANDOM_SEED': None,
+        'RANDOM_SEED': random_seed,
     }
 
 
@@ -645,7 +642,12 @@ def render(sim, sim_params, filename):
 
 
 if __name__ == "__main__":
-    sim_params = default_params()
-    sim = Simulation(sim_params)
-    sim.initialize_simulation()
-    render(sim, sim_params, "spiral1_1 (2).mp4")
+    sim_params_sym = default_params(placement='symmetric')
+    sim_sym = Simulation(sim_params_sym)
+    sim_sym.initialize_simulation()
+    render(sim_sym, sim_params_sym, "spiral_symmetric (1).mp4")
+
+    sim_params_rand = default_params(placement='random', random_seed=None)
+    sim_rand = Simulation(sim_params_rand)
+    sim_rand.initialize_simulation()
+    render(sim_rand, sim_params_rand, "spiral_random (1).mp4")
