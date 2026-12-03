@@ -41,7 +41,7 @@ class Cell:
         return self.n
 
     @staticmethod
-    def _polygon_moments(points, weight):
+    def polygon_moments(points, weight):
         x, y = points[:, 0], points[:, 1]
         x_next, y_next = np.roll(x, -1), np.roll(y, -1)
         dx = x - x_next
@@ -51,8 +51,8 @@ class Cell:
         return mx, my, area
 
     def calculate_center_of_mass(self):
-        mx1, my1, a1 = self._polygon_moments(self.m, self.rho1)
-        mx2, my2, a2 = self._polygon_moments(self.n, self.rho2 - self.rho1)
+        mx1, my1, a1 = self.polygon_moments(self.m, self.rho1)
+        mx2, my2, a2 = self.polygon_moments(self.n, self.rho2 - self.rho1)
         area = a1 + a2
         if abs(area) < 1e-10:
             return self.m.mean(axis=0)
@@ -124,10 +124,10 @@ class CollisionModule:
         close = np.triu(gaps < reaches[:, None] + reaches[None, :], k=1)
 
         for i, j in np.argwhere(close):
-            self._check_one_way(all_cells[i], all_cells[j])
-            self._check_one_way(all_cells[j], all_cells[i])
+            self.check_one_way(all_cells[i], all_cells[j])
+            self.check_one_way(all_cells[j], all_cells[i])
 
-    def _check_one_way(self, cell_a, cell_b):
+    def check_one_way(self, cell_a, cell_b):
         offsets = cell_a.m - cell_b.center_of_mass
         dists_sq = np.einsum('ij,ij->i', offsets, offsets)
         near = np.flatnonzero(~cell_a.bonded & (dists_sq < cell_b.reach ** 2))
@@ -135,9 +135,7 @@ class CollisionModule:
         if near.size == 0:
             return
 
-        inside, triangle = self.points_in_fan(cell_a.m[near],
-                                              cell_b.center_of_mass,
-                                              cell_b.m)
+        inside, triangle = self.points_in_fan(cell_a.m[near], cell_b.center_of_mass, cell_b.m)
         n_a = len(cell_a.m)
         n_b = len(cell_b.m)
 
@@ -145,11 +143,11 @@ class CollisionModule:
             if cell_a.bonded[node_a]:
                 continue
 
-            candidate_b = self._nearest_free_node(cell_a.m[node_a], cell_b, tri)
+            candidate_b = self.nearest_free_node(cell_a.m[node_a], cell_b, tri)
             if candidate_b is None:
                 continue
 
-            self._bond(cell_a, node_a, cell_b, candidate_b)
+            self.bond(cell_a, node_a, cell_b, candidate_b)
 
             for offset_a in [-1, 1]:
                 nbr_a = (node_a + offset_a) % n_a
@@ -160,10 +158,10 @@ class CollisionModule:
                     if cell_b.bonded[nbr_b]:
                         continue
                     if np.linalg.norm(cell_a.m[nbr_a] - cell_b.m[nbr_b]) < 0.1:
-                        self._bond(cell_a, nbr_a, cell_b, nbr_b)
+                        self.bond(cell_a, nbr_a, cell_b, nbr_b)
                         break
 
-    def _nearest_free_node(self, point, cell_b, tri):
+    def nearest_free_node(self, point, cell_b, tri):
         n_b = len(cell_b.m)
         window = self.params.get('BOND_SEARCH_WINDOW', 40)
         idx = (tri + np.arange(-window, window + 2)) % n_b
@@ -173,7 +171,7 @@ class CollisionModule:
         d = np.linalg.norm(cell_b.m[idx] - point, axis=1)
         return int(idx[np.argmin(d)])
 
-    def _bond(self, cell_a, node_a, cell_b, node_b):
+    def bond(self, cell_a, node_a, cell_b, node_b):
         key_a = (cell_a.id, node_a)
         key_b = (cell_b.id, node_b)
 
@@ -256,13 +254,13 @@ class Simulation:
             print(f"t={current_time:.3f}: {bonds_after - bonds_before} new bonded pairs")
 
         if self.time_step == 0:
-            self._step_heuns_method(current_time)
+            self.step_heuns_method(current_time)
         else:
-            self._step_ab2_method(current_time)
+            self.step_ab2_method(current_time)
 
         self.time_step += 1
 
-    def _calculate_forces_at_state(self, cell, m, n, center_of_mass, t):
+    def calculate_forces_at_state(self, cell, m, n, center_of_mass, t):
         p = self.params
 
         effective_beta = p['BETA'] * p['REACTION_DAMPING_K'] ** np.count_nonzero(cell.bonded)
@@ -289,10 +287,10 @@ class Simulation:
         total_n = force_nuc_center + force_reaction + force_nuc_surface
         return total_m, total_n
 
-    def _calculate_current_forces(self, cell, t):
-        return self._calculate_forces_at_state(cell, cell.m, cell.n, cell.center_of_mass, t)
+    def calculate_current_forces(self, cell, t):
+        return self.calculate_forces_at_state(cell, cell.m, cell.n, cell.center_of_mass, t)
 
-    def _apply_adhesion_forces(self, forces_m):
+    def apply_adhesion_forces(self, forces_m):
         for group in self.collision_module.groups:
             total_force = np.zeros(2)
             for cell, node in group:
@@ -300,7 +298,7 @@ class Simulation:
             for cell, node in group:
                 forces_m[cell.id, node] = total_force
 
-    def _heun_second_stage(self, k1_m, k1_n, t):
+    def heun_second_stage(self, k1_m, k1_n, t):
             h = self.h
 
             predicted_states = []
@@ -316,24 +314,24 @@ class Simulation:
                 predicted_states.append((pred_m, pred_n, pred_com))
 
             k2_forces = [
-                self._calculate_forces_at_state(cell, pred_m, pred_n, pred_com, t + h)
+                self.calculate_forces_at_state(cell, pred_m, pred_n, pred_com, t + h)
                 for cell, (pred_m, pred_n, pred_com) in zip(self.all_cells, predicted_states)
             ]
             k2_m = np.stack([f[0] for f in k2_forces])
             k2_n = np.stack([f[1] for f in k2_forces])
-            self._apply_adhesion_forces(k2_m)
+            self.apply_adhesion_forces(k2_m)
 
             return k2_m, k2_n
 
-    def _step_heuns_method(self, t):
+    def step_heuns_method(self, t):
         h = self.h
 
-        k1_forces = [self._calculate_current_forces(cell, t) for cell in self.all_cells]
+        k1_forces = [self.calculate_current_forces(cell, t) for cell in self.all_cells]
         k1_m = np.stack([f[0] for f in k1_forces])
         k1_n = np.stack([f[1] for f in k1_forces])
-        self._apply_adhesion_forces(k1_m)
+        self.apply_adhesion_forces(k1_m)
 
-        k2_m, k2_n = self._heun_second_stage(k1_m, k1_n, t)
+        k2_m, k2_n = self.heun_second_stage(k1_m, k1_n, t)
 
         for cell in self.all_cells:
             f1_m, f2_m = k1_m[cell.id], k2_m[cell.id]
@@ -348,16 +346,16 @@ class Simulation:
             cell.restart[:] = False
             cell.center_of_mass = cell.calculate_center_of_mass()
 
-    def _step_ab2_method(self, t):
+    def step_ab2_method(self, t):
         h = self.h
 
-        current_forces = [self._calculate_current_forces(cell, t) for cell in self.all_cells]
+        current_forces = [self.calculate_current_forces(cell, t) for cell in self.all_cells]
         fn_m = np.stack([f[0] for f in current_forces])
         fn_n = np.stack([f[1] for f in current_forces])
-        self._apply_adhesion_forces(fn_m)
+        self.apply_adhesion_forces(fn_m)
 
         if any(cell.restart.any() for cell in self.all_cells):
-            k2_m, k2_n = self._heun_second_stage(fn_m, fn_n, t)
+            k2_m, k2_n = self.heun_second_stage(fn_m, fn_n, t)
         else:
             k2_m = k2_n = None
 
@@ -485,5 +483,5 @@ if __name__ == "__main__":
 
     ani = FuncAnimation(fig, update_animation, frames=FRAMES + 1, interval=50, blit=True, repeat=False)
     writer = FFMpegWriter(fps=20, metadata=dict(artist='Me'), bitrate=1800)
-    ani.save("CASE4_two_signal_cells.mp4", writer=writer)
+    ani.save("CASE4.mp4", writer=writer)
     print("Done!")
