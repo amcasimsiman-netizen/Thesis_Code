@@ -7,6 +7,7 @@ Python implementation of the Dilão & Hauser extending the model of chemotaxis w
 ## Requirements
 * Python 3.13 (64-bit)
 * NumPy
+* SciPy
 * Matplotlib
 * FFmpeg (for MP4 animation rendering)
 
