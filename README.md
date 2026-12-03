@@ -16,10 +16,8 @@ Python implementation of the Dilão & Hauser extending the model of chemotaxis w
 * **`CASE_3.py`**: Multiple cells aggregating toward a signal source.
 * **`CASE_4.py`**: Multiple cells aggregating toward two signal sources.
 * **`CASE_5.py`**: Collective migration toward multiple signal cells with time-delayed signaling.
-* **`SPIRAL_CASE1.py`**: Symmetric arrangement of cells around emission center.
-* **`SPIRAL_CASE2.py`**: Randomly placed cells around emission center.
-* **`TARGET_CASE1.py`**: Symmetric arrangement of cells around emission center.
-* **`TARGET_CASE2.py`**: Randomly placed cells around emission center.
+* **`SPIRAL.py`**: Symmetric arrangement and randomly placed cells around emission center.
+* **`TARGET.py`**: Symmetric arrangement and randomly placed cells around emission center.
 
 ## Running the Cases
 Run any self-contained case script to execute the simulation and generate its `.mp4` animation:
@@ -29,7 +27,5 @@ python CASE_2.py
 python CASE_3.py
 python CASE_4.py
 python CASE_5.py
-python SPIRAL_CASE1.py
-python SPIRAL_CASE2.py
-python TARGET_CASE1.py
-python TARGET_CASE2.py
+python SPIRAL.py
+python TARGET.py
